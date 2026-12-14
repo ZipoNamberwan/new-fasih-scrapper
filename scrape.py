@@ -3,6 +3,8 @@ import getpass
 import json
 import os
 import time
+from urllib.parse import quote_plus
+
 import requests
 from camoufox.sync_api import Camoufox
 
@@ -12,11 +14,13 @@ from extract_excel import extract_json_to_excel
 TARGET_URL = "https://fasih-sm.bps.go.id/app"
 
 # Global delays & rate limit configuration (in seconds)
-DEFAULT_DELAY = 5  # Delay between iterative requests
-DETAIL_DELAY = 5   # Delay between fetching respondent detail data
+DEFAULT_DELAY = 2  # Delay between iterative requests
+DETAIL_DELAY = 1   # Delay between fetching respondent detail data
 
 # Region configuration
-ENABLE_USER_PROMPT_REGION_LEVEL = True  # Set True to prompt user for target level, False to use maximum region level from metadata
+# The respondent list API returns empty pages past this many rows (page 3 at 100 rows/page), so any
+# region whose total exceeds it is split into its sub-regions at the next level, recursively.
+MAX_ROWS_PER_REGION = 200
 ROOT_REGION_NAME = "JAWA TIMUR"         # Root region name to start building hierarchy
 ROOT_REGION_CODE = "35"                 # Root region code
 
@@ -424,36 +428,43 @@ def fetch_region_metadata(page, region_group_id, timeout=30):
     return {}
 
 
-def prompt_user_select_region_level(region_metadata):
-    """Displays available region levels and prompts user to pick a target level."""
-    levels = region_metadata.get("level", [])
-    if not levels:
-        print("[!] No region levels defined. Defaulting to Level 1.")
-        return 1
+def get_max_region_level(region_metadata):
+    """Returns how many region levels this survey's region group has (varies per survey)."""
+    levels = region_metadata.get("level", []) if region_metadata else []
+    max_level = region_metadata.get("levelCount") if region_metadata else None
+    max_level = max_level or len(levels) or 1
+    level_names = " > ".join(lvl.get("name", f"Level {i}") for i, lvl in enumerate(levels, start=1))
+    print(f"[+] Region levels available: {max_level}" + (f" ({level_names})" if level_names else ""))
+    return max_level
 
-    if not ENABLE_USER_PROMPT_REGION_LEVEL:
-        target_level = region_metadata.get("levelCount") or len(levels)
-        selected_level_name = levels[target_level - 1].get("name", f"Level {target_level}")
-        print(f"[*] Region level prompt disabled. Using maximum region level: [{target_level}] {selected_level_name}")
-        return target_level
 
+def prompt_user_select_region_scope():
+    """Asks whether to scrape all regions or only specific region codes (any level, comma-separated).
+
+    Returns an empty list for "all regions", otherwise the list of selected region codes.
+    """
     print("\n" + "=" * 60)
-    print("                    REGION LEVELS                   ")
+    print("                    REGION SCOPE                    ")
     print("=" * 60)
-    for lvl in levels:
-        lvl_id = lvl.get("id")
-        lvl_name = lvl.get("name", "N/A")
-        print(f"[{lvl_id}] {lvl_name}")
-
+    print(f"[1] All regions under {ROOT_REGION_NAME} ({ROOT_REGION_CODE})")
+    print("[2] Specific region code(s) only")
     print("=" * 60)
     while True:
-        choice = input(f"Select target region level (1-{len(levels)}): ").strip()
-        if choice.isdigit() and 1 <= int(choice) <= len(levels):
-            target_level = int(choice)
-            selected_level_name = levels[target_level - 1].get("name", f"Level {target_level}")
-            print(f"\n[+] Selected Target Level: [{target_level}] {selected_level_name}")
-            return target_level
-        print(f"[!] Invalid choice. Please enter a number between 1 and {len(levels)}.")
+        choice = input("Select region scope (1 or 2): ").strip()
+        if choice == "1":
+            print("\n[+] Selected Scope: All regions")
+            return []
+        if choice == "2":
+            break
+        print("[!] Invalid choice. Please enter 1 or 2.")
+
+    while True:
+        raw = input("Enter region code(s), any level, separated by commas (e.g. 3501, 3578010): ").strip()
+        codes = list(dict.fromkeys(c.strip() for c in raw.split(",") if c.strip()))
+        if codes:
+            print(f"\n[+] Selected Region Code(s): {', '.join(codes)}")
+            return codes
+        print("[!] Please enter at least one region code.")
 
 
 def fetch_regions_for_level(page, group_id, level_num, parent_full_code=None):
@@ -541,8 +552,16 @@ def save_survey_templates(page, survey_data, survey_id, period_id):
                 print(f"[!] Error saving template file {template_path}: {e}")
 
 
-def build_region_hierarchy(page, group_id, target_level):
-    """Traverses regions starting from root region down to target_level and returns list of paths."""
+def build_region_hierarchy(page, group_id, target_level, region_codes=None, max_level=None):
+    """Traverses regions starting from root region down to target_level and returns list of paths.
+
+    If region_codes is given, only branches belonging to those codes are traversed. Codes may be at
+    any level (region fullCodes are hierarchical prefixes, e.g. 35 > 3501 > 3501010):
+      - a code at or above target_level is expanded down to target_level;
+      - a code below target_level is scraped as that region itself (traversal goes down to its level).
+    """
+    region_codes = [c for c in (region_codes or []) if c]
+    max_level = max(max_level or target_level, target_level)
     print(f"\n[*] Fetching Level 1 regions...")
     level1_regions = fetch_regions_for_level(page, group_id, 1)
 
@@ -563,32 +582,178 @@ def build_region_hierarchy(page, group_id, target_level):
 
     print(f"[+] Root region selected: {jt_region.get('name')} (Code: {jt_region.get('fullCode')})")
 
+    root_code = str(jt_region.get("fullCode", ""))
+    if region_codes:
+        valid_codes = [c for c in region_codes if c.startswith(root_code) or root_code.startswith(c)]
+        for c in region_codes:
+            if c not in valid_codes:
+                print(f"[!] Warning: Region code '{c}' is not under root region {root_code}. Ignoring it.")
+        region_codes = valid_codes
+        if not region_codes:
+            print("[!] No valid region codes left to scrape.")
+            return []
+
+    def is_within_selection(code):
+        # The region itself is a selected code or lies inside one
+        return not region_codes or any(code.startswith(c) for c in region_codes)
+
+    def leads_to_selection(code):
+        # The region is a selected code, inside one, or an ancestor of one
+        return any(code.startswith(c) or c.startswith(code) for c in region_codes)
+
     # List of lists representing region branch paths from Level 1 down to current level
     current_paths = [[jt_region]]
+    finished_paths = []
 
-    for lvl in range(2, target_level + 1):
-        print(f"[*] Fetching Level {lvl} sub-regions for {len(current_paths)} parent region(s)...")
-        next_paths = []
+    for lvl in range(2, max_level + 1):
+        to_expand = []
         for path in current_paths:
+            parent_code = str(path[-1].get("fullCode", ""))
+            # Past target level: stop once the path is inside a selected region; keep
+            # descending only for paths that are ancestors of a deeper selected code.
+            if lvl > target_level and is_within_selection(parent_code):
+                finished_paths.append(path)
+            else:
+                to_expand.append(path)
+
+        if not to_expand:
+            current_paths = []
+            break
+
+        print(f"[*] Fetching Level {lvl} sub-regions for {len(to_expand)} parent region(s)...")
+        next_paths = []
+        for path in to_expand:
             parent = path[-1]
             children = fetch_regions_for_level(page, group_id, lvl, parent_full_code=parent.get("fullCode"))
             for child in children:
+                if region_codes and not leads_to_selection(str(child.get("fullCode", ""))):
+                    continue
                 next_paths.append(path + [child])
         current_paths = next_paths
         print(f"[+] Total region paths at Level {lvl}: {len(current_paths)}")
 
-    return current_paths
+    finished_paths.extend(current_paths)
+
+    if region_codes:
+        # Drop ancestor-only paths whose deeper selected code was never found
+        finished_paths = [p for p in finished_paths if is_within_selection(str(p[-1].get("fullCode", "")))]
+        found_codes = {str(r.get("fullCode", "")) for p in finished_paths for r in p}
+        for c in region_codes:
+            if not any(fc.startswith(c) for fc in found_codes):
+                print(f"[!] Warning: Region code '{c}' did not match any region.")
+
+    return finished_paths
 
 
-def fetch_survey_respondents(page, survey_period_id, survey_id, region_path=None, delay=DEFAULT_DELAY):
-    """Fetches all respondents for a survey period and region path by paginating through results."""
+def build_assignment_extra_param(survey_period_id, region_path=None, status_alias=None):
+    """Builds the assignmentExtraParam filter shared by the respondent list and status aggregation APIs."""
+    param = {
+        "surveyPeriodId": survey_period_id,
+        "assignmentErrorStatusType": -1,
+        "filterTargetType": "TARGET_ONLY",
+    }
+    if region_path:
+        for idx, reg in enumerate(region_path, start=1):
+            param[f"region{idx}Id"] = reg["id"]
+    if status_alias:
+        param["assignmentStatusAlias"] = status_alias
+    return param
+
+
+def fetch_status_aggregation(page, survey_id, survey_period_id, region_paths=None, timeout=15):
+    """Fetches assignment status counts (e.g. OPEN, DRAFT, SUBMITTED BY Pencacah) for a period.
+
+    Counts are summed over the given starting region paths. Returns a list of (status, count),
+    largest first, or None if every request failed.
+    """
+    print(f"\n[*] Fetching assignment status summary...")
+    endpoint = "https://fasih-sm.bps.go.id/app/api/analytic/api/v2/assignment/datatable-all-user-survey-periode-aggregation"
+    counts = {}
+    any_ok = False
+
+    for path in (region_paths or [None]):
+        cookies, headers = get_session_auth(
+            page,
+            referer=f"https://fasih-sm.bps.go.id/app/surveys/{survey_id}/{survey_period_id}/data?page=1&perPage=100",
+        )
+        headers["content-type"] = "application/json"
+        payload = {
+            "search": {"value": "", "regex": False},
+            "assignmentExtraParam": build_assignment_extra_param(survey_period_id, path),
+        }
+        try:
+            resp = requests.post(endpoint, cookies=cookies, headers=headers, json=payload, timeout=timeout)
+            if resp.status_code == 200:
+                any_ok = True
+                for agg in resp.json().get("searchAggregation", []) or []:
+                    key = agg.get("keyAggregation")
+                    if key:
+                        counts[key] = counts.get(key, 0) + (agg.get("docCount") or 0)
+            else:
+                print(f"[!] Status summary request returned status code: {resp.status_code}")
+        except Exception as e:
+            print(f"[!] Error fetching status summary: {e}")
+
+    if not any_ok:
+        return None
+    return sorted(counts.items(), key=lambda kv: kv[1], reverse=True)
+
+
+def prompt_user_select_statuses(status_counts):
+    """Lets the user pick one or more assignment statuses (e.g. '2', '2,3') or 0 for all statuses.
+
+    The API accepts only one assignmentStatusAlias per request, so each selected status is
+    scraped in its own pass. Returns a list of status aliases, or [None] for no filter.
+    """
+    if not status_counts:
+        print("[!] No status summary available. Scraping all statuses.")
+        return [None]
+
+    total = sum(c for _, c in status_counts)
+    print("\n" + "=" * 60)
+    print("                   ASSIGNMENT STATUS                ")
+    print("=" * 60)
+    print(f"[0] All statuses, no filter ({total})")
+    for idx, (status, count) in enumerate(status_counts, start=1):
+        print(f"[{idx}] {status} ({count})")
+    print("=" * 60)
+    while True:
+        choice = input(f"Select status(es) (e.g., 0 or 2 or 2,3): ").strip()
+        parts = [p.strip() for p in choice.split(",") if p.strip()]
+        if parts and all(p.isdigit() and 0 <= int(p) <= len(status_counts) for p in parts):
+            indices = list(dict.fromkeys(int(p) for p in parts))
+            if 0 in indices:
+                if len(indices) > 1:
+                    print("[!] 0 (all statuses) cannot be combined with other choices.")
+                    continue
+                print("\n[+] Selected Status: All statuses")
+                return [None]
+            selected = [status_counts[i - 1][0] for i in indices]
+            print(f"\n[+] Selected {len(selected)} status(es):")
+            for i in indices:
+                print(f"    - {status_counts[i - 1][0]} ({status_counts[i - 1][1]})")
+            return selected
+        print(f"[!] Invalid selection. Enter numbers between 0 and {len(status_counts)} separated by commas.")
+
+
+def fetch_survey_respondents(page, survey_period_id, survey_id, region_path=None, delay=DEFAULT_DELAY, max_rows=None, status_alias=None):
+    """Fetches all respondents for a survey period and region path by paginating through results.
+
+    Returns a dict:
+      respondents - list of fetched rows
+      total       - totalHit reported by the server (None if the first request failed)
+      ok          - False if a request failed
+      too_many    - True if max_rows is set and total exceeds it (only the first page is fetched then)
+    """
     region_desc = " > ".join([r.get("name", "") for r in region_path]) if region_path else f"Period {survey_period_id}"
     print(f"\n[*] Fetching respondents for: {region_desc}...")
+    ok = True
+    too_many = False
 
-    cookies, headers = get_session_auth(
-        page,
-        referer=f"https://fasih-sm.bps.go.id/app/surveys/{survey_id}/{survey_period_id}/data?page=1&perPage=100",
-    )
+    referer = f"https://fasih-sm.bps.go.id/app/surveys/{survey_id}/{survey_period_id}/data?page=1&perPage=100"
+    if status_alias:
+        referer += f"&status={quote_plus(status_alias)}"
+    cookies, headers = get_session_auth(page, referer=referer)
     headers["content-type"] = "application/json"
 
     endpoint = "https://fasih-sm.bps.go.id/app/api/analytic/api/v2/assignment/datatable-all-user-survey-periode"
@@ -597,14 +762,7 @@ def fetch_survey_respondents(page, survey_period_id, survey_id, region_path=None
     page_size = 100
     total_hit = None
 
-    assignment_extra_param = {
-        "surveyPeriodId": survey_period_id,
-        "assignmentErrorStatusType": -1,
-        "filterTargetType": "TARGET_ONLY",
-    }
-    if region_path:
-        for idx, reg in enumerate(region_path, start=1):
-            assignment_extra_param[f"region{idx}Id"] = reg["id"]
+    assignment_extra_param = build_assignment_extra_param(survey_period_id, region_path, status_alias)
 
     while True:
         payload = {
@@ -640,12 +798,17 @@ def fetch_survey_respondents(page, survey_period_id, survey_id, region_path=None
 
             if resp.status_code != 200:
                 print(f"[!] Error at start={start}: Status {resp.status_code}")
+                ok = False
                 break
 
             data = resp.json()
             if total_hit is None:
                 total_hit = data.get("totalHit", 0)
                 print(f"[+] Total respondents: {total_hit}")
+                if max_rows is not None and total_hit > max_rows:
+                    print(f"[*] {total_hit} rows exceeds the {max_rows}-row limit; will split into sub-regions.")
+                    too_many = True
+                    break
 
             if total_hit == 0:
                 break
@@ -665,10 +828,104 @@ def fetch_survey_respondents(page, survey_period_id, survey_id, region_path=None
 
         except Exception as e:
             print(f"[!] Exception at start={start}: {e}")
+            ok = False
             break
 
-    print(f"[+] Retrieved {len(all_respondents)} respondents for [{region_desc}].")
-    return all_respondents
+    if not too_many:
+        print(f"[+] Retrieved {len(all_respondents)} respondents for [{region_desc}].")
+    return {"respondents": all_respondents, "total": total_hit, "ok": ok, "too_many": too_many}
+
+
+def get_progress_key(status_alias=None):
+    """Key in region_progress.json holding completed regions. Each status filter is tracked
+    separately, since a region completed for one status is not complete for another."""
+    return f"completed_regions::{status_alias}" if status_alias else "completed_regions"
+
+
+def scrape_regions_adaptive(page, survey_id, period_id, group_id, start_paths, max_level, progress, respondents_map, status_alias=None):
+    """Scrapes respondents region by region, going one level deeper wherever a region has more
+    than MAX_ROWS_PER_REGION rows. Works with any number of region levels (max_level).
+
+    A region is recorded in region_progress.json only once all its rows were fetched (or, if it
+    was split, once all its sub-regions are complete), so a resume re-tries anything incomplete.
+    """
+    progress_key = get_progress_key(status_alias)
+    completed = set(progress.get(progress_key, []))
+    state = {"requests": 0}
+
+    def key_of(path):
+        return " > ".join(str(r.get("fullCode", r.get("id", ""))) for r in path)
+
+    def name_of(path):
+        return " > ".join(r.get("name", "") for r in path)
+
+    def mark_done(path):
+        completed.add(key_of(path))
+        progress[progress_key] = sorted(completed)
+        save_region_progress(survey_id, period_id, progress)
+        print(f"[+] Region [{name_of(path)}] completed and saved to region_progress.json.")
+
+    def process(path):
+        if key_of(path) in completed:
+            print(f"[*] Region [{name_of(path)}] is present in region_progress.json. Skipping.")
+            return True
+
+        if state["requests"] > 0:
+            time.sleep(DEFAULT_DELAY)
+        state["requests"] += 1
+
+        can_go_deeper = len(path) < max_level
+        result = fetch_survey_respondents(
+            page, period_id, survey_id, region_path=path, delay=DEFAULT_DELAY,
+            max_rows=MAX_ROWS_PER_REGION if can_go_deeper else None, status_alias=status_alias,
+        )
+        if not result["ok"] and result["total"] is None:
+            print(f"[!] Region [{name_of(path)}] request failed. Not marked complete; resume will retry it.")
+            return False
+
+        if result["too_many"]:
+            child_level = len(path) + 1
+            print(f"[*] Splitting [{name_of(path)}] into Level {child_level} sub-regions...")
+            children = fetch_regions_for_level(page, group_id, child_level, parent_full_code=path[-1].get("fullCode"))
+            if children:
+                print(f"[+] Found {len(children)} sub-region(s) at Level {child_level}.")
+                all_ok = True
+                for child in children:
+                    all_ok = process(path + [child]) and all_ok
+                if all_ok:
+                    mark_done(path)
+                return all_ok
+
+            # No sub-regions available: fetch what this level allows
+            print(f"[!] No Level {child_level} sub-regions for [{name_of(path)}]. Fetching at this level anyway.")
+            time.sleep(DEFAULT_DELAY)
+            result = fetch_survey_respondents(page, period_id, survey_id, region_path=path, delay=DEFAULT_DELAY, status_alias=status_alias)
+
+        for item in result["respondents"]:
+            item_id = str(item.get("id", ""))
+            if item_id:
+                respondents_map[item_id] = item
+
+        if result["respondents"]:
+            print(f"[*] Writing respondents for [{name_of(path)}] to data.xlsx...")
+            save_respondents_to_excel(list(respondents_map.values()), survey_id, period_id)
+
+        total = result["total"] or 0
+        if result["ok"] and len(result["respondents"]) >= total:
+            mark_done(path)
+            return True
+
+        print(
+            f"[!] Region [{name_of(path)}] incomplete: got {len(result['respondents'])}/{total} rows"
+            + (" (deepest level reached, cannot split further)." if not can_go_deeper else ".")
+            + " Not marked complete."
+        )
+        return False
+
+    all_ok = True
+    for path in start_paths:
+        all_ok = process(path) and all_ok
+    return all_ok
 
 
 def fetch_assignment_detail(page, assignment_id, period_id, timeout=15):
@@ -847,11 +1104,18 @@ def main():
                     region_group_id, survey_data = fetch_survey_metadata(page, survey_id)
                     if region_group_id:
                         region_metadata = fetch_region_metadata(page, region_group_id)
-                        target_level = prompt_user_select_region_level(region_metadata)
+                        max_level = get_max_region_level(region_metadata)
+                        region_codes = prompt_user_select_region_scope()
 
-                        # Step 6: Build region hierarchy starting from JAWA TIMUR down to target_level
-                        region_paths = build_region_hierarchy(page, region_group_id, target_level)
-                        print(f"\n[+] Total target regions to scrape: {len(region_paths)}")
+                        # Step 6: Resolve starting region(s): the root (JAWA TIMUR) for "all regions",
+                        # or the regions matching the selected codes. Deeper levels are only fetched
+                        # later, when a region has too many rows.
+                        region_paths = build_region_hierarchy(
+                            page, region_group_id, 1, region_codes=region_codes, max_level=max_level
+                        )
+                        print(f"\n[+] Starting region(s) to scrape: {len(region_paths)}")
+                        for p in region_paths:
+                            print(f"    - {' > '.join(r.get('name', '') for r in p)}")
 
                         if selected_periods and region_paths:
                             for period in selected_periods:
@@ -868,12 +1132,14 @@ def main():
                                     print(f"[*] Mode 1 (New Download): Clearing existing data for Period '{period_name}'...")
                                     clear_period_data(survey_id, period_id)
 
-                                progress = load_region_progress(survey_id, period_id)
-                                completed_region_keys = set(progress.get("completed_regions", []))
+                                # Status filter(s), based on this period's status counts
+                                status_counts = fetch_status_aggregation(page, survey_id, period_id, region_paths)
+                                status_aliases = prompt_user_select_statuses(status_counts)
 
-                                # Dynamically evaluate if all target regions are completed
-                                all_target_keys = {" > ".join([r.get("fullCode", r.get("id", "")) for r in p]) for p in region_paths} if region_paths else set()
-                                all_regions_completed = all_target_keys.issubset(completed_region_keys) if all_target_keys else False
+                                progress = load_region_progress(survey_id, period_id)
+
+                                # Starting regions count as complete once all their sub-regions are complete
+                                all_target_keys = {" > ".join(str(r.get("fullCode", r.get("id", ""))) for r in p) for p in region_paths} if region_paths else set()
 
                                 # Load existing respondents from data.xlsx or cached JSONs if resuming
                                 existing_respondents_by_id = {}
@@ -904,41 +1170,33 @@ def main():
 
                                 period_respondents_map = dict(existing_respondents_by_id)
 
-                                if not all_regions_completed:
-                                    for r_idx, path in enumerate(region_paths):
-                                        region_key = " > ".join([r.get("fullCode", r.get("id", "")) for r in path])
-                                        region_name_desc = " > ".join([r.get("name", "") for r in path])
-
-                                        # Check if region is already recorded in region_progress.json
-                                        if region_key in completed_region_keys:
-                                            print(f"[*] Region [{region_name_desc}] is present in region_progress.json. Skipping server fetch.")
-                                            continue
-
-                                        if r_idx > 0:
-                                            print(f"[*] Pausing {DEFAULT_DELAY}s before switching to next region...")
+                                # The API takes only one assignmentStatusAlias per request, so each
+                                # selected status gets its own pass over the regions.
+                                for s_idx, status_alias in enumerate(status_aliases, start=1):
+                                    status_label = status_alias or "All statuses"
+                                    if len(status_aliases) > 1:
+                                        print("\n" + "-" * 60)
+                                        print(f"[*] Status {s_idx}/{len(status_aliases)}: {status_label}")
+                                        print("-" * 60)
+                                        if s_idx > 1:
                                             time.sleep(DEFAULT_DELAY)
 
-                                        # 1. Fetch all iteration of survey respondent for this specific region
-                                        respondents = fetch_survey_respondents(page, period_id, survey_id, region_path=path, delay=DEFAULT_DELAY)
-                                        for item in respondents:
-                                            item_id = str(item.get("id", ""))
-                                            if item_id:
-                                                period_respondents_map[item_id] = item
+                                    completed_region_keys = set(progress.get(get_progress_key(status_alias), []))
+                                    all_regions_completed = all_target_keys.issubset(completed_region_keys) if all_target_keys else False
 
-                                        # 2. Write/save respondent list to data.xlsx first
-                                        print(f"[*] Writing respondents for [{region_name_desc}] to data.xlsx...")
-                                        save_respondents_to_excel(list(period_respondents_map.values()), survey_id, period_id)
-
-                                        # 3. Only after data.xlsx save succeeds, mark region as complete in region_progress.json
-                                        completed_region_keys.add(region_key)
-                                        progress["completed_regions"] = list(completed_region_keys)
-                                        save_region_progress(survey_id, period_id, progress)
-                                        print(f"[+] Region [{region_name_desc}] completed and saved to region_progress.json.")
-
-                                    if all_target_keys.issubset(completed_region_keys):
-                                        print(f"\n[+] All regions for Period '{period_name}' completed.")
-                                else:
-                                    print(f"[*] All regions for Period '{period_name}' were completed. Skipping region network requests entirely.")
+                                    if not all_regions_completed:
+                                        # Start at the highest selected level; any region with more than
+                                        # MAX_ROWS_PER_REGION rows is split into the next level, recursively.
+                                        all_done = scrape_regions_adaptive(
+                                            page, survey_id, period_id, region_group_id, region_paths,
+                                            max_level, progress, period_respondents_map, status_alias=status_alias,
+                                        )
+                                        if all_done:
+                                            print(f"\n[+] All regions for Period '{period_name}' [{status_label}] completed.")
+                                        else:
+                                            print(f"\n[!] Some regions for Period '{period_name}' [{status_label}] are incomplete. Run Resume (mode 2) to retry them.")
+                                    else:
+                                        print(f"[*] All regions for Period '{period_name}' [{status_label}] were completed. Skipping region network requests.")
 
                                 period_respondents = list(period_respondents_map.values())
 

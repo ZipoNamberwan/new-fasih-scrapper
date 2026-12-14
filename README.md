@@ -34,9 +34,10 @@ A browser window opens first, then the terminal asks for:
    - `3` — Extract only (rebuilds `data.xlsx` from JSON files already downloaded, no network scraping)
 4. **Survey** to scrape, from the list fetched after login
 5. **Survey period(s)** — a single number, comma-separated (`1,2`), or `all`
-6. **Region level** (skipped if scraping metadata only has one level) — how deep into the region hierarchy to drill down (e.g. province → regency → district)
+6. **Region scope** — scrape all regions, or only specific region codes (any level, comma-separated, e.g. `3501, 3578010`)
+7. **Assignment status** (per period) — pick one or more statuses from the live counts (e.g. `2` or `2,3`), or `0` for all statuses. The API accepts only one status per request, so each selected status is scraped in its own pass
 
-The script then paginates through respondents for every target region, fetches each respondent's detail, and writes progress as it goes — so it's safe to stop and resume later with mode `2`.
+There is no region-level prompt: the script starts at the highest level and, whenever a region has more than `MAX_ROWS_PER_REGION` (200) respondents — the API returns empty pages past that — splits it into its sub-regions at the next level, as deep as the survey's region levels go. It then paginates through respondents for every region, fetches each respondent's detail, and writes progress as it goes — so it's safe to stop and resume later with mode `2`.
 
 At the end it prompts `Press Enter to close browser...` so you can inspect the page before it closes.
 
@@ -61,7 +62,7 @@ Settings live at the top of [scrape.py](scrape.py):
 |---|---|
 | `HEADLESS` | Set `True` to run the browser without a visible window (keep `False` while testing login/OTP) |
 | `ROOT_REGION_NAME` / `ROOT_REGION_CODE` | Starting province for the region hierarchy (defaults to Jawa Timur) |
-| `ENABLE_USER_PROMPT_REGION_LEVEL` | If `False`, always uses the deepest region level instead of asking |
+| `MAX_ROWS_PER_REGION` | Row limit of the respondent list API; regions above it are split into sub-regions |
 | `DEFAULT_DELAY` / `DETAIL_DELAY` | Seconds to wait between paginated/detail requests (avoid rate limiting) |
 | `RESULT_DIR` / `OUTPUT_FILENAME` | Where output is written and the Excel file name |
 
