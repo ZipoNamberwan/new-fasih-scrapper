@@ -2,6 +2,8 @@ import csv
 import getpass
 import json
 import os
+import re
+import sys
 import time
 from urllib.parse import quote_plus
 
@@ -18,9 +20,16 @@ DEFAULT_DELAY = 2  # Delay between iterative requests
 DETAIL_DELAY = 1   # Delay between fetching respondent detail data
 
 # Region configuration
-# The respondent list API returns empty pages past this many rows (page 3 at 100 rows/page), so any
-# region whose total exceeds it is split into its sub-regions at the next level, recursively.
+# Any region whose total exceeds this many rows is split into its sub-regions at the next level,
+# recursively. The respondent list API returns empty pages past 200 rows, and its paging is not
+# stable (page 2 can repeat rows from page 1), so 100 (= one page) avoids paging altogether.
 MAX_ROWS_PER_REGION = 200
+PAGE_SIZE = 100
+PAGE_RETRIES = 3                        # Attempts per page on error / rate limit / empty page
+RESPONSE_TEXT_LIMIT = 2000              # Max characters of a failed response saved in region_progress.json
+NON_JSON_WAIT = 20                      # Seconds (x attempt) to wait after a non-JSON (firewall/login) response
+# Sort the respondent list by id so pages don't overlap. Set to [] to disable if the API rejects it.
+RESPONDENT_SORT_ORDER = [{"column": 0, "dir": "asc"}]
 ROOT_REGION_NAME = "JAWA TIMUR"         # Root region name to start building hierarchy
 ROOT_REGION_CODE = "35"                 # Root region code
 
@@ -29,7 +38,7 @@ RESULT_DIR = "result"                   # Folder to save output Excel files
 OUTPUT_FILENAME = "data.xlsx"          # Output file name
 
 # Selectors (Full XPaths, prefixed for Playwright's locator engine)
-INIT_LOGIN_BTN_SELECTOR = "xpath=/html/body/div[1]/div/div/div/div[1]/div/div/div/div/div/div[2]/a[1]/span"
+INIT_LOGIN_BTN_SELECTOR = "xpath=/html/body/div[1]/div/div/div/div[1]/div/main/div/div[2]/a[1]/div[2]"
 USERNAME_SELECTOR = "xpath=/html/body/div/div[2]/div/div/div/div/form/div[1]/input"
 PASSWORD_SELECTOR = "xpath=/html/body/div/div[2]/div/div/div/div/form/div[2]/input"
 LOGIN_BTN_SELECTOR = "xpath=/html/body/div/div[2]/div/div/div/div/form/div[4]/input[2]"
@@ -80,6 +89,47 @@ def login_and_verify_otp(page, url, username, password, otp=""):
 
     # Wait briefly for post-login page/requests to settle
     time.sleep(5)
+
+
+def describe_non_json_response(resp, label="response"):
+    """Summarises a non-JSON response (usually an HTML firewall/login page) and saves its body to
+    result/debug/ for inspection. Returns a short description such as "HTML page 'Login'"."""
+    body = resp.text or ""
+    content_type = resp.headers.get("content-type", "unknown")
+    title_match = re.search(r"<title[^>]*>(.*?)</title>", body, re.IGNORECASE | re.DOTALL)
+    if title_match:
+        summary = f"HTML page '{title_match.group(1).strip()[:80]}'"
+    elif not body.strip():
+        summary = "empty body"
+    else:
+        summary = f"{content_type}: {body.strip()[:80]!r}"
+    summary += f", HTTP {resp.status_code}, final URL {resp.url}"
+
+    try:
+        debug_dir = os.path.join(RESULT_DIR, "debug")
+        os.makedirs(debug_dir, exist_ok=True)
+        debug_path = os.path.join(debug_dir, f"non_json_{time.strftime('%Y%m%d_%H%M%S')}.html")
+        with open(debug_path, "w", encoding="utf-8") as f:
+            f.write(f"<!-- {label} | {summary} -->\n{body}")
+        print(f"[*] Saved the non-JSON response to {debug_path}")
+    except Exception:
+        pass
+    return summary
+
+
+def refresh_browser_session(page):
+    """Reloads the app in the browser so the site's firewall/bot-check can run its JavaScript and
+    issue fresh cookies; get_session_auth() then picks them up on the next request."""
+    try:
+        print("[*] Refreshing the browser session (reloading the app page)...")
+        page.goto(TARGET_URL, timeout=60000, wait_until="load")
+        time.sleep(5)
+        current = page.url or ""
+        if "login" in current.lower() or "sso" in current.lower() or "auth" in current.lower():
+            print(f"[!] The browser is on a login page ({current}). The session has probably expired; "
+                  f"log in again in the browser window, the script will pick up the new session.")
+    except Exception as e:
+        print(f"[!] Could not refresh the browser session: {e}")
 
 
 def get_session_auth(page, referer="https://fasih-sm.bps.go.id"):
@@ -740,10 +790,11 @@ def fetch_survey_respondents(page, survey_period_id, survey_id, region_path=None
     """Fetches all respondents for a survey period and region path by paginating through results.
 
     Returns a dict:
-      respondents - list of fetched rows
+      respondents - list of fetched rows, de-duplicated by id
       total       - totalHit reported by the server (None if the first request failed)
-      ok          - False if a request failed
+      ok          - False if a request failed after all retries
       too_many    - True if max_rows is set and total exceeds it (only the first page is fetched then)
+      complete    - True only if the number of UNIQUE rows reached total
     """
     region_desc = " > ".join([r.get("name", "") for r in region_path]) if region_path else f"Period {survey_period_id}"
     print(f"\n[*] Fetching respondents for: {region_desc}...")
@@ -753,19 +804,18 @@ def fetch_survey_respondents(page, survey_period_id, survey_id, region_path=None
     referer = f"https://fasih-sm.bps.go.id/app/surveys/{survey_id}/{survey_period_id}/data?page=1&perPage=100"
     if status_alias:
         referer += f"&status={quote_plus(status_alias)}"
-    cookies, headers = get_session_auth(page, referer=referer)
-    headers["content-type"] = "application/json"
 
     endpoint = "https://fasih-sm.bps.go.id/app/api/analytic/api/v2/assignment/datatable-all-user-survey-periode"
-    all_respondents = []
+    unique_rows = {}  # id -> row; pages can overlap, so rows are de-duplicated by id
     start = 0
-    page_size = 100
+    page_size = PAGE_SIZE
     total_hit = None
+    sort_order = RESPONDENT_SORT_ORDER
 
     assignment_extra_param = build_assignment_extra_param(survey_period_id, region_path, status_alias)
 
-    while True:
-        payload = {
+    def build_payload(start, order):
+        return {
             "start": start,
             "length": page_size,
             "columns": [
@@ -782,64 +832,150 @@ def fetch_survey_respondents(page, survey_period_id, survey_id, region_path=None
                 {"data": "data9", "orderable": True},
                 {"data": "data10", "orderable": True},
             ],
-            "order": [],
+            "order": order,
             "search": {"value": "", "regex": False},
             "assignmentExtraParam": assignment_extra_param,
         }
 
-        try:
-            resp = requests.post(
-                endpoint,
-                cookies=cookies,
-                headers=headers,
-                json=payload,
-                timeout=15,
-            )
+    last_error = {"msg": None, "response": None}
 
-            if resp.status_code != 200:
-                print(f"[!] Error at start={start}: Status {resp.status_code}")
-                ok = False
-                break
+    def post_page(start):
+        """Requests one page, retrying on errors and rate limits. Returns the JSON body or None."""
+        nonlocal sort_order
+        global RESPONDENT_SORT_ORDER
+        last_error["msg"] = None
+        last_error["response"] = None
+        for attempt in range(1, PAGE_RETRIES + 1):
+            try:
+                cookies, headers = get_session_auth(page, referer=referer)
+                headers["content-type"] = "application/json"
+                resp = requests.post(
+                    endpoint, cookies=cookies, headers=headers,
+                    json=build_payload(start, sort_order), timeout=30,
+                )
+                if resp.status_code == 200:
+                    try:
+                        return resp.json()
+                    except ValueError:
+                        # 200 but not JSON: firewall/bot-check page or a login page (expired session)
+                        summary = describe_non_json_response(resp, label=f"respondents start={start}")
+                        last_error["msg"] = f"non-JSON response ({summary})"
+                        last_error["response"] = (resp.text or "")[:RESPONSE_TEXT_LIMIT]
+                        wait = NON_JSON_WAIT * attempt
+                        print(f"[!] start={start}: got {summary} instead of JSON (attempt {attempt}/{PAGE_RETRIES}).")
+                        refresh_browser_session(page)
+                        if attempt < PAGE_RETRIES:
+                            print(f"[*] Waiting {wait}s before retrying...")
+                            time.sleep(wait)
+                        continue
+                if sort_order and resp.status_code in (400, 500):
+                    print(f"[!] Status {resp.status_code} with sorting enabled; retrying without sort order.")
+                    sort_order = []
+                    RESPONDENT_SORT_ORDER = []  # don't try sorting again this run
+                    continue
+                last_error["msg"] = f"HTTP {resp.status_code}" + (" (rate limited)" if resp.status_code == 429 else "")
+                last_error["response"] = (resp.text or "")[:RESPONSE_TEXT_LIMIT]
+                wait = 10 * attempt if resp.status_code == 429 else 3 * attempt
+                print(f"[!] start={start}: Status {resp.status_code} (attempt {attempt}/{PAGE_RETRIES}). Waiting {wait}s...")
+            except Exception as e:
+                last_error["msg"] = f"{type(e).__name__}: {e}"
+                last_error["response"] = None
+                wait = 3 * attempt
+                print(f"[!] start={start}: {e} (attempt {attempt}/{PAGE_RETRIES}). Waiting {wait}s...")
+            if attempt < PAGE_RETRIES:
+                time.sleep(wait)
+        last_error["msg"] = last_error.get("msg") or "request failed"
+        return None
 
-            data = resp.json()
-            if total_hit is None:
-                total_hit = data.get("totalHit", 0)
-                print(f"[+] Total respondents: {total_hit}")
-                if max_rows is not None and total_hit > max_rows:
-                    print(f"[*] {total_hit} rows exceeds the {max_rows}-row limit; will split into sub-regions.")
-                    too_many = True
-                    break
-
-            if total_hit == 0:
-                break
-
-            batch = data.get("searchData", [])
-            if not batch:
-                break
-
-            all_respondents.extend(batch)
-            print(f"[*] Fetched {len(all_respondents)}/{total_hit} respondents")
-
-            if len(all_respondents) >= total_hit or len(batch) < page_size:
-                break
-
-            start += page_size
-            time.sleep(delay)
-
-        except Exception as e:
-            print(f"[!] Exception at start={start}: {e}")
+    empty_page_retries = 0
+    no_progress_pages = 0
+    stop_reason = None
+    while True:
+        data = post_page(start)
+        if data is None:
+            print(f"[!] Giving up on page start={start}.")
+            stop_reason = f"page start={start} failed after {PAGE_RETRIES} attempts: {last_error['msg']}"
             ok = False
             break
 
+        if total_hit is None:
+            total_hit = data.get("totalHit", 0) or 0
+            print(f"[+] Total respondents: {total_hit}")
+            if max_rows is not None and total_hit > max_rows:
+                print(f"[*] {total_hit} rows exceeds the {max_rows}-row limit; will split into sub-regions.")
+                too_many = True
+                break
+
+        if total_hit == 0:
+            break
+
+        batch = data.get("searchData") or []
+        if not batch:
+            if empty_page_retries < PAGE_RETRIES - 1:
+                empty_page_retries += 1
+                print(f"[!] Empty page at start={start} before reaching {total_hit} rows. Retrying...")
+                time.sleep(delay)
+                continue
+            print(f"[!] Empty page at start={start}; the API returned no more rows.")
+            stop_reason = f"API returned an empty page at start={start}"
+            break
+        empty_page_retries = 0
+
+        new_rows = 0
+        for i, row in enumerate(batch):
+            rid = str(row.get("id") or f"_noid_{start + i}")
+            if rid not in unique_rows:
+                unique_rows[rid] = row
+                new_rows += 1
+        duplicates = len(batch) - new_rows
+        print(
+            f"[*] Fetched {len(unique_rows)}/{total_hit} unique respondents"
+            + (f" ({len(batch)} rows returned for length={page_size})" if len(batch) < page_size else "")
+            + (f" ({duplicates} duplicate row(s) on this page)" if duplicates else "")
+        )
+
+        if len(unique_rows) >= total_hit:
+            break
+
+        # The server may return fewer rows than requested (e.g. 10 of 26 with length=100) without
+        # it being the last page, so keep going and advance by what was actually returned.
+        if new_rows == 0:
+            no_progress_pages += 1
+            if no_progress_pages >= PAGE_RETRIES:
+                print(f"[!] No new rows after {no_progress_pages} page(s); stopping at {len(unique_rows)}/{total_hit}.")
+                stop_reason = f"pages kept returning duplicate rows (stuck at start={start})"
+                break
+        else:
+            no_progress_pages = 0
+
+        start += len(batch)
+        time.sleep(delay)
+
+    respondents = list(unique_rows.values())
+    complete = ok and not too_many and total_hit is not None and len(respondents) >= total_hit
     if not too_many:
-        print(f"[+] Retrieved {len(all_respondents)} respondents for [{region_desc}].")
-    return {"respondents": all_respondents, "total": total_hit, "ok": ok, "too_many": too_many}
+        print(f"[+] Retrieved {len(respondents)}/{total_hit} unique respondents for [{region_desc}].")
+    return {
+        "respondents": respondents, "total": total_hit, "ok": ok, "too_many": too_many,
+        "complete": complete, "error": stop_reason,
+        "error_response": last_error["response"] if stop_reason else None,
+    }
 
 
 def get_progress_key(status_alias=None):
     """Key in region_progress.json holding completed regions. Each status filter is tracked
     separately, since a region completed for one status is not complete for another."""
     return f"completed_regions::{status_alias}" if status_alias else "completed_regions"
+
+
+def get_failed_key(status_alias=None):
+    """Key in region_progress.json holding failed regions and why they failed (per status)."""
+    return f"failed_regions::{status_alias}" if status_alias else "failed_regions"
+
+
+def get_warning_key(status_alias=None):
+    """Key in region_progress.json holding completed regions with missing rows (per status)."""
+    return f"region_warnings::{status_alias}" if status_alias else "region_warnings"
 
 
 def scrape_regions_adaptive(page, survey_id, period_id, group_id, start_paths, max_level, progress, respondents_map, status_alias=None):
@@ -851,6 +987,10 @@ def scrape_regions_adaptive(page, survey_id, period_id, group_id, start_paths, m
     """
     progress_key = get_progress_key(status_alias)
     completed = set(progress.get(progress_key, []))
+    failed_key = get_failed_key(status_alias)
+    warning_key = get_warning_key(status_alias)
+    failed = progress.setdefault(failed_key, {})      # region key -> {name, reason, ...}
+    warnings = progress.setdefault(warning_key, {})
     state = {"requests": 0}
 
     def key_of(path):
@@ -862,13 +1002,82 @@ def scrape_regions_adaptive(page, survey_id, period_id, group_id, start_paths, m
     def mark_done(path):
         completed.add(key_of(path))
         progress[progress_key] = sorted(completed)
+        failed.pop(key_of(path), None)
         save_region_progress(survey_id, period_id, progress)
         print(f"[+] Region [{name_of(path)}] completed and saved to region_progress.json.")
 
+    def mark_failed(path, reason, rows_fetched=None, total=None, response_text=None):
+        failed[key_of(path)] = {
+            "name": name_of(path),
+            "reason": reason,
+            "rows_fetched": rows_fetched,
+            "total": total,
+            "response_text": response_text,
+            "failed_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        save_region_progress(survey_id, period_id, progress)
+        print(f"[!] Region [{name_of(path)}] recorded as failed in region_progress.json: {reason}")
+
+    def store(path, respondents):
+        for item in respondents:
+            item_id = str(item.get("id", ""))
+            if item_id:
+                respondents_map[item_id] = item
+        if respondents:
+            print(f"[*] Writing respondents for [{name_of(path)}] to data.xlsx...")
+            save_respondents_to_excel(list(respondents_map.values()), survey_id, period_id)
+
+    def split(path, parent_total):
+        """Processes the sub-regions of path. Returns True/False, or None if it has no sub-regions."""
+        child_level = len(path) + 1
+        print(f"[*] Splitting [{name_of(path)}] into Level {child_level} sub-regions...")
+        children = fetch_regions_for_level(page, group_id, child_level, parent_full_code=path[-1].get("fullCode"))
+        if not children:
+            return None
+        print(f"[+] Found {len(children)} sub-region(s) at Level {child_level}.")
+        all_ok = True
+        child_totals = []
+        for child in children:
+            child_ok, child_total = process(path + [child])
+            all_ok = child_ok and all_ok
+            child_totals.append(child_total)
+
+        # Sub-region totals should add up to the parent's total. If they don't, some assignments
+        # are not attached to any sub-region and cannot be reached by splitting.
+        if parent_total is not None and all(t is not None for t in child_totals):
+            child_sum = sum(child_totals)
+            if child_sum < parent_total:
+                message = (
+                    f"{parent_total} rows but its Level {child_level} sub-regions only add up to {child_sum}; "
+                    f"{parent_total - child_sum} row(s) are not assigned to any sub-region and were not fetched"
+                )
+                print(f"[!] WARNING: [{name_of(path)}] has {message}.")
+                warnings[key_of(path)] = {"name": name_of(path), "warning": message}
+        if all_ok:
+            mark_done(path)
+        return all_ok
+
     def process(path):
+        """Like _process, but an unexpected error in one region is logged (with traceback) and the
+        region is left incomplete, instead of aborting the whole run."""
+        try:
+            return _process(path)
+        except Exception as e:
+            import traceback
+            print(f"[!] Unexpected error in region [{name_of(path)}]: {e!r}")
+            traceback.print_exc(file=sys.stdout)
+            print(f"[!] Region [{name_of(path)}] not marked complete; continuing with the next region.")
+            try:
+                mark_failed(path, f"unexpected error: {type(e).__name__}: {e}")
+            except Exception:
+                pass
+            return False, None
+
+    def _process(path):
+        """Returns (ok, total) where total is the region's row count (None if not fetched this run)."""
         if key_of(path) in completed:
             print(f"[*] Region [{name_of(path)}] is present in region_progress.json. Skipping.")
-            return True
+            return True, None
 
         if state["requests"] > 0:
             time.sleep(DEFAULT_DELAY)
@@ -879,52 +1088,70 @@ def scrape_regions_adaptive(page, survey_id, period_id, group_id, start_paths, m
             page, period_id, survey_id, region_path=path, delay=DEFAULT_DELAY,
             max_rows=MAX_ROWS_PER_REGION if can_go_deeper else None, status_alias=status_alias,
         )
-        if not result["ok"] and result["total"] is None:
+        total = result["total"]
+        if total is None:
             print(f"[!] Region [{name_of(path)}] request failed. Not marked complete; resume will retry it.")
-            return False
+            mark_failed(
+                path, f"could not get the row count: {result.get('error') or 'request failed'}",
+                response_text=result.get("error_response"),
+            )
+            return False, None
 
-        if result["too_many"]:
-            child_level = len(path) + 1
-            print(f"[*] Splitting [{name_of(path)}] into Level {child_level} sub-regions...")
-            children = fetch_regions_for_level(page, group_id, child_level, parent_full_code=path[-1].get("fullCode"))
-            if children:
-                print(f"[+] Found {len(children)} sub-region(s) at Level {child_level}.")
-                all_ok = True
-                for child in children:
-                    all_ok = process(path + [child]) and all_ok
-                if all_ok:
-                    mark_done(path)
-                return all_ok
+        if result["complete"]:
+            store(path, result["respondents"])
+            mark_done(path)
+            return True, total
 
-            # No sub-regions available: fetch what this level allows
-            print(f"[!] No Level {child_level} sub-regions for [{name_of(path)}]. Fetching at this level anyway.")
+        if can_go_deeper:
+            # Too many rows, or paging lost/duplicated rows: use smaller sub-regions instead.
+            if not result["too_many"]:
+                store(path, result["respondents"])
+                print(f"[!] Got only {len(result['respondents'])}/{total} unique rows for [{name_of(path)}]; splitting into smaller regions.")
+            split_ok = split(path, total)
+            if split_ok is not None:
+                return split_ok, total
+
+            print(f"[!] No Level {len(path) + 1} sub-regions for [{name_of(path)}]. Fetching at this level anyway.")
             time.sleep(DEFAULT_DELAY)
             result = fetch_survey_respondents(page, period_id, survey_id, region_path=path, delay=DEFAULT_DELAY, status_alias=status_alias)
 
-        for item in result["respondents"]:
-            item_id = str(item.get("id", ""))
-            if item_id:
-                respondents_map[item_id] = item
-
-        if result["respondents"]:
-            print(f"[*] Writing respondents for [{name_of(path)}] to data.xlsx...")
-            save_respondents_to_excel(list(respondents_map.values()), survey_id, period_id)
-
-        total = result["total"] or 0
-        if result["ok"] and len(result["respondents"]) >= total:
+        store(path, result["respondents"])
+        if result["complete"]:
             mark_done(path)
-            return True
+            return True, total
 
         print(
-            f"[!] Region [{name_of(path)}] incomplete: got {len(result['respondents'])}/{total} rows"
+            f"[!] Region [{name_of(path)}] incomplete: got {len(result['respondents'])}/{total} unique rows"
             + (" (deepest level reached, cannot split further)." if not can_go_deeper else ".")
-            + " Not marked complete."
+            + " Not marked complete; resume will retry it."
         )
-        return False
+        reason = f"incomplete: got {len(result['respondents'])}/{total} unique rows"
+        if result.get("error"):
+            reason += f" ({result['error']})"
+        if not can_go_deeper:
+            reason += "; deepest region level, cannot split further"
+        elif not result.get("error"):
+            reason += "; no sub-regions to split into"
+        mark_failed(
+            path, reason, rows_fetched=len(result["respondents"]), total=total,
+            response_text=result.get("error_response"),
+        )
+        return False, total
 
     all_ok = True
     for path in start_paths:
-        all_ok = process(path) and all_ok
+        path_ok, _ = process(path)
+        all_ok = path_ok and all_ok
+
+    if failed:
+        print(f"\n[!] {len(failed)} failed region(s) (see '{failed_key}' in region_progress.json):")
+        for info in failed.values():
+            print(f"    - {info['name']}: {info['reason']}")
+    if warnings:
+        print(f"\n[!] {len(warnings)} region(s) with rows outside any sub-region (see '{warning_key}'):")
+        for info in warnings.values():
+            print(f"    - {info['name']}: {info['warning']}")
+    save_region_progress(survey_id, period_id, progress)
     return all_ok
 
 
@@ -1003,6 +1230,17 @@ def enrich_respondents_with_details(page, respondents, survey_id, period_id, del
     return respondents
 
 
+_EXCEL_ILLEGAL_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+EXCEL_MAX_CELL_CHARS = 32767
+
+
+def clean_excel_text(text):
+    """Removes control characters Excel/openpyxl reject (e.g. from copy-pasted addresses) and
+    truncates text to Excel's per-cell limit."""
+    text = _EXCEL_ILLEGAL_CHARS.sub("", text)
+    return text[:EXCEL_MAX_CELL_CHARS]
+
+
 def save_respondents_to_excel(respondents, survey_id, period_id):
     """Saves collected respondents to {RESULT_DIR}/{survey_id}/{period_id}/{OUTPUT_FILENAME}."""
     if not respondents:
@@ -1018,9 +1256,10 @@ def save_respondents_to_excel(respondents, survey_id, period_id):
         row = {}
         for k, v in item.items():
             if isinstance(v, (dict, list)):
-                row[k] = json.dumps(v, ensure_ascii=False)
-            else:
-                row[k] = v
+                v = json.dumps(v, ensure_ascii=False)
+            if isinstance(v, str):
+                v = clean_excel_text(v)
+            row[k] = v
         flattened_data.append(row)
 
     try:
@@ -1212,7 +1451,9 @@ def main():
             input("\nPress Enter to close browser...")
 
         except Exception as e:
+            import traceback
             print(f"[!] Error occurred: {e}")
+            traceback.print_exc(file=sys.stdout)
         # No explicit driver.quit() needed — the `with Camoufox(...)` block closes the
         # browser/context automatically on exit, including on exception.
 
